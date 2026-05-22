@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Stock Predictor Report</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172126;
+      --muted: #607078;
+      --line: #d7e0df;
+      --panel: #f7faf8;
+      --buy: #0f8f62;
+      --sell: #b63b47;
+      --hold: #66737a;
+      --model: #1769aa;
+      --bench: #c26f20;
+      --bg: #ffffff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Arial, Helvetica, sans-serif;
+      color: var(--ink);
+      background: var(--bg);
+    }
+    header {
+      padding: 28px 32px 18px;
+      border-bottom: 1px solid var(--line);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: clamp(24px, 4vw, 42px);
+      line-height: 1.05;
+      letter-spacing: 0;
+    }
+    .subhead {
+      margin: 0;
+      color: var(--muted);
+      max-width: 980px;
+      line-height: 1.45;
+    }
+    main {
+      padding: 22px 32px 34px;
+      display: grid;
+      gap: 22px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: end;
+      gap: 16px;
+      padding: 16px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    label {
+      display: grid;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--muted);
+      min-width: 190px;
+    }
+    input {
+      border: 1px solid #aab8b6;
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 16px;
+      color: var(--ink);
+      background: white;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(150px, 1fr));
+      gap: 12px;
+    }
+    .stat {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      min-height: 96px;
+    }
+    .stat span {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 10px;
+      text-transform: uppercase;
+    }
+    .stat strong {
+      display: block;
+      font-size: clamp(22px, 3vw, 31px);
+      line-height: 1.05;
+    }
+    .positive { color: var(--buy); }
+    .negative { color: var(--sell); }
+    .chart-wrap {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .chart-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    h2 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 0;
+    }
+    .legend {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .key {
+      width: 11px;
+      height: 11px;
+      display: inline-block;
+      border-radius: 50%;
+      margin-right: 6px;
+      vertical-align: -1px;
+    }
+    canvas {
+      width: 100%;
+      height: 430px;
+      display: block;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(280px, .9fr);
+      gap: 18px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--line);
+      text-align: right;
+    }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--muted); font-weight: 600; }
+    .note {
+      color: var(--muted);
+      line-height: 1.45;
+      font-size: 13px;
+      margin: 0;
+    }
+    @media (max-width: 820px) {
+      header, main { padding-left: 18px; padding-right: 18px; }
+      .stats, .grid { grid-template-columns: 1fr; }
+      canvas { height: 330px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>AI Stock Predictor Report</h1>
+    <p class="subhead">Dataset: sample_prices.csv. Educational use only; this is not financial advice.</p>
+  </header>
+  <main>
+    <section class="controls">
+      <label>
+        Starting amount
+        <input id="startingCash" type="number" min="1" step="100" value="10000">
+      </label>
+      <label>
+        Trade cost, basis points
+        <input id="tradeCost" type="number" min="0" step="1" value="0" disabled>
+      </label>
+      <p class="note">The chart rescales from model multipliers, so changing the starting amount shows how the same backtest would look with a different bankroll.</p>
+    </section>
+
+    <section class="stats">
+      <div class="stat"><span>Model final value</span><strong id="modelValue">$0</strong></div>
+      <div class="stat"><span>Buy and hold final</span><strong id="benchValue">$0</strong></div>
+      <div class="stat"><span>Model return</span><strong id="modelReturn">0%</strong></div>
+      <div class="stat"><span>Excess vs buy and hold</span><strong id="excessReturn">0%</strong></div>
+    </section>
+
+    <section class="chart-wrap">
+      <div class="chart-head">
+        <h2>Portfolio Value Backtest</h2>
+        <div class="legend">
+          <span><i class="key" style="background: var(--model)"></i>Model strategy</span>
+          <span><i class="key" style="background: var(--bench)"></i>Buy and hold</span>
+          <span><i class="key" style="background: var(--buy)"></i>BUY</span>
+          <span><i class="key" style="background: var(--sell)"></i>SELL</span>
+        </div>
+      </div>
+      <canvas id="equityChart" width="1200" height="430"></canvas>
+    </section>
+
+    <section class="grid">
+      <div class="chart-wrap">
+        <div class="chart-head">
+          <h2>Backtest Metrics</h2>
+        </div>
+        <table>
+          <tbody id="metricRows"></tbody>
+        </table>
+      </div>
+      <div class="chart-wrap">
+        <div class="chart-head">
+          <h2>Latest Forecast</h2>
+        </div>
+        <table>
+          <tbody id="forecastRows"></tbody>
+        </table>
+        <p class="note">Signals use the configured neutral threshold. HOLD keeps the current long/cash position in the portfolio simulation.</p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const report = {"label": "sample_prices.csv", "horizon": 1, "threshold": 0.002, "metrics": {"return_mae": 0.011136507797611422, "return_rmse": 0.014361142135399064, "direction_accuracy": 0.5471698113207547, "baseline_direction_accuracy": 0.5660377358490566, "test_rows": 53.0, "train_rows": 157.0}, "portfolio": {"starting_cash": 25000.0, "final_strategy_value": 27064.182457944222, "final_buy_hold_value": 26063.474723332383, "strategy_return": 0.08256729831776877, "buy_hold_return": 0.04253898893329544, "excess_return": 0.04002830938447354, "max_drawdown": -0.04077223550992626, "buy_hold_max_drawdown": -0.09735225719995455, "trades": 5.0, "market_exposure": 0.6226415094339622, "trade_cost_bps": 2.0}, "prediction": {"last_date": "2026-05-22", "last_close": 127.90510147035656, "forecast_horizon_days": 1, "predicted_return": 0.005322509733713373, "predicted_close": 128.58587761792413, "signal": "BUY", "confidence": 0.566910684773165}, "equity": [{"date": "2026-03-10", "close": 122.68615642013204, "actual_return": 0.009339973032457705, "predicted_return": 0.0006442107140873783, "signal": "HOLD", "position": 0, "strategy_value": 25000.0, "buy_hold_value": 25233.49932581144, "strategy_multiplier": 1.0, "buy_hold_multiplier": 1.0093399730324577}, {"date": "2026-03-11", "close": 123.83204181255196, "actual_return": 0.006440612954705216, "predicted_return": 0.0012326233897684614, "signal": "HOLD", "position": 0, "strategy_value": 25000.0, "buy_hold_value": 25396.01852846181, "strategy_multiplier": 1.0, "buy_hold_multiplier": 1.0158407411384724}, {"date": "2026-03-12", "close": 124.62959606525747, "actual_return": 0.018420559000891013, "predicted_return": 0.004171367477921555, "signal": "BUY", "position": 1, "strategy_value": 25455.42187222727, "buy_hold_value": 25863.82738615306, "strategy_multiplier": 1.0182168748890907, "buy_hold_multiplier": 1.0345530954461224}, {"date": "2026-03-13", "close": 126.92534289283476, "actual_return": 3.756499151807979e-05, "predicted_return": 0.002869108299019918, "signal": "BUY", "position": 1, "strategy_value": 25456.37810493399, "buy_hold_value": 25864.79896060945, "strategy_multiplier": 1.0182551241973596, "buy_hold_multiplier": 1.034591958424378}, {"date": "2026-03-16", "close": 126.93011084226396, "actual_return": -0.0035454675340486075, "predicted_return": 0.005388639224782638, "signal": "BUY", "position": 1, "strategy_value": 25366.12334282848, "buy_hold_value": 25773.096155619914, "strategy_multiplier": 1.0146449337131391, "buy_hold_multiplier": 1.0309238462247965}, {"date": "2026-03-17", "close": 126.48008425517952, "actual_return": -0.0012205149730448728, "predicted_return": 0.006164329670747968, "signal": "BUY", "position": 1, "strategy_value": 25335.163609480453, "buy_hold_value": 25741.639705860256, "strategy_multiplier": 1.0134065443792182, "buy_hold_multiplier": 1.0296655882344103}, {"date": "2026-03-18", "close": 126.3257134185541, "actual_return": 0.010435051939247542, "predicted_return": 0.005169204598034706, "signal": "BUY", "position": 1, "strategy_value": 25599.537357634716, "buy_hold_value": 26010.255053192304, "strategy_multiplier": 1.0239814943053887, "buy_hold_multiplier": 1.0404102021276922}, {"date": "2026-03-19", "close": 127.6439287993392, "actual_return": -0.008198448189202567, "predicted_return": 0.0055287496039566, "signal": "BUY", "position": 1, "strategy_value": 25389.66087694059, "buy_hold_value": 25797.01132475076, "strategy_multiplier": 1.0155864350776236, "buy_hold_multiplier": 1.0318804529900305}, {"date": "2026-03-20", "close": 126.59744666241156, "actual_return": -0.0013988921417611433, "predicted_return": 0.0029145722907726193, "signal": "BUY", "position": 1, "strategy_value": 25354.14347985786, "buy_hold_value": 25760.924088327643, "strategy_multiplier": 1.0141657391943144, "buy_hold_multiplier": 1.0304369635331057}, {"date": "2026-03-23", "close": 126.42035048910849, "actual_return": -0.009391429943324758, "predicted_return": 0.0046400122128156165, "signal": "BUY", "position": 1, "strategy_value": 25116.031817593772, "buy_hold_value": 25518.992174476807, "strategy_multiplier": 1.0046412727037508, "buy_hold_multiplier": 1.0207596869790723}, {"date": "2026-03-24", "close": 125.23308262407946, "actual_return": -0.008928414824705966, "predicted_return": 0.00210490397086306, "signal": "BUY", "position": 1, "strategy_value": 24891.785466775782, "buy_hold_value": 25291.148026434654, "strategy_multiplier": 0.9956714186710313, "buy_hold_multiplier": 1.011645921057386}, {"date": "2026-03-25", "close": 124.114949712635, "actual_return": -0.0003048888402940042, "predicted_return": 0.001676560382101604, "signal": "HOLD", "position": 1, "strategy_value": 24884.196239171968, "buy_hold_value": 25283.43703764317, "strategy_multiplier": 0.9953678495668787, "buy_hold_multiplier": 1.0113374815057268}, {"date": "2026-03-26", "close": 124.07710844955396, "actual_return": 0.0404201840003906, "predicted_return": -0.00030534160391547014, "signal": "HOLD", "position": 1, "strategy_value": 25890.020029861127, "buy_hold_value": 26305.398214866997, "strategy_multiplier": 1.035600801194445, "buy_hold_multiplier": 1.05221592859468}, {"date": "2026-03-27", "close": 129.09232800332134, "actual_return": -0.005324370188525829, "predicted_return": -0.0017337292857053808, "signal": "HOLD", "position": 1, "strategy_value": 25752.1719790338, "buy_hold_value": 26165.33853681446, "strategy_multiplier": 1.030086879161352, "buy_hold_multiplier": 1.0466135414725783}, {"date": "2026-03-30", "close": 128.40499266053305, "actual_return": 0.003784942804791802, "predicted_return": 0.005426048140088131, "signal": "BUY", "position": 1, "strategy_value": 25849.642477073605, "buy_hold_value": 26264.372846644317, "strategy_multiplier": 1.0339856990829441, "buy_hold_multiplier": 1.0505749138657727}, {"date": "2026-03-31", "close": 128.89099821360287, "actual_return": 0.00030186493545025783, "predicted_return": 0.00852962668241426, "signal": "BUY", "position": 1, "strategy_value": 25857.44557773136, "buy_hold_value": 26272.30113985831, "strategy_multiplier": 1.0342978231092543, "buy_hold_multiplier": 1.0508920455943325}, {"date": "2026-04-01", "close": 128.92990588645873, "actual_return": -0.004723824192500947, "predicted_return": 0.006382564844329114, "signal": "BUY", "position": 1, "strategy_value": 25735.299550754997, "buy_hold_value": 26148.19540814118, "strategy_multiplier": 1.0294119820302, "buy_hold_multiplier": 1.0459278163256471}, {"date": "2026-04-02", "close": 128.3208636778954, "actual_return": -0.0021622493113712116, "predicted_return": 0.005944274288812484, "signal": "BUY", "position": 1, "strategy_value": 25679.653417023444, "buy_hold_value": 26091.656490626327, "strategy_multiplier": 1.0271861366809378, "buy_hold_multiplier": 1.043666259625053}, {"date": "2026-04-03", "close": 128.04340197877332, "actual_return": 0.02798523308156864, "predicted_return": -0.0016253961978426011, "signal": "HOLD", "position": 1, "strategy_value": 26398.304503352745, "buy_hold_value": 26821.837579000727, "strategy_multiplier": 1.0559321801341097, "buy_hold_multiplier": 1.0728735031600292}, {"date": "2026-04-06", "close": 131.62672642770627, "actual_return": -0.007434667512922988, "predicted_return": -0.0006079459478420062, "signal": "HOLD", "position": 1, "strategy_value": 26202.04188646542, "buy_hold_value": 26622.426134515234, "strategy_multiplier": 1.0480816754586169, "buy_hold_multiplier": 1.0648970453806093}, {"date": "2026-04-07", "close": 130.6481254809018, "actual_return": 0.021963771349972516, "predicted_return": 0.0025291521357004463, "signal": "BUY", "position": 1, "strategy_value": 26777.53754336215, "buy_hold_value": 27207.155014915257, "strategy_multiplier": 1.071101501734486, "buy_hold_multiplier": 1.0882862005966103}, {"date": "2026-04-08", "close": 133.51765103626684, "actual_return": 0.006996196587075287, "predicted_return": 0.002385204094535807, "signal": "BUY", "position": 1, "strategy_value": 26964.8784601333, "buy_hold_value": 27397.501619974635, "strategy_multiplier": 1.078595138405332, "buy_hold_multiplier": 1.0959000647989854}, {"date": "2026-04-09", "close": 134.45176677076108, "actual_return": -0.01622803628311309, "predicted_return": 0.0009627778774485684, "signal": "HOLD", "position": 1, "strategy_value": 26527.29143411252, "buy_hold_value": 26952.893969619035, "strategy_multiplier": 1.0610916573645008, "buy_hold_multiplier": 1.0781157587847614}, {"date": "2026-04-10", "close": 132.26987862127652, "actual_return": -0.012206506994515198, "predicted_return": 0.005619184810182918, "signal": "BUY", "position": 1, "strategy_value": 26203.485865676485, "buy_hold_value": 26623.893280856453, "strategy_multiplier": 1.0481394346270594, "buy_hold_multiplier": 1.0649557312342581}, {"date": "2026-04-13", "close": 130.65532542272223, "actual_return": -0.008513691877836904, "predicted_return": 0.001589839873403462, "signal": "HOLD", "position": 1, "strategy_value": 25980.39746089086, "buy_hold_value": 26397.22565687483, "strategy_multiplier": 1.0392158984356346, "buy_hold_multiplier": 1.0558890262749931}, {"date": "2026-04-14", "close": 129.54296623987466, "actual_return": -0.01728519578459098, "predicted_return": -0.002601358560272453, "signal": "SELL", "position": 0, "strategy_value": 25975.201381398685, "buy_hold_value": 25940.944443225722, "strategy_multiplier": 1.0390080552559473, "buy_hold_multiplier": 1.0376377777290289}, {"date": "2026-04-15", "close": 127.30379070590176, "actual_return": 0.018646826105961578, "predicted_return": -0.006256619938119448, "signal": "SELL", "position": 0, "strategy_value": 25975.201381398685, "buy_hold_value": 26424.660723282963, "strategy_multiplier": 1.0390080552559473, "buy_hold_multiplier": 1.0569864289313184}, {"date": "2026-04-16", "close": 129.67760235382443, "actual_return": 0.00797013672865976, "predicted_return": -0.007034911913067925, "signal": "SELL", "position": 0, "strategy_value": 25975.201381398685, "buy_hold_value": 26635.268882255972, "strategy_multiplier": 1.0390080552559473, "buy_hold_multiplier": 1.065410755290239}, {"date": "2026-04-17", "close": 130.71115057522917, "actual_return": 0.010729743460123675, "predicted_return": -0.0013179063764099698, "signal": "HOLD", "position": 0, "strategy_value": 25975.201381398685, "buy_hold_value": 26921.058484353995, "strategy_multiplier": 1.0390080552559473, "buy_hold_multiplier": 1.0768423393741597}, {"date": "2026-04-20", "close": 132.11364768827897, "actual_return": -0.012749059084487535, "predicted_return": -0.0004308925265267521, "signal": "HOLD", "position": 0, "strategy_value": 25975.201381398685, "buy_hold_value": 26577.84031912002, "strategy_multiplier": 1.0390080552559473, "buy_hold_multiplier": 1.0631136127648009}, {"date": "2026-04-21", "close": 130.42932298803393, "actual_return": 0.011223104579013876, "predicted_return": 0.001752196226524956, "signal": "HOLD", "position": 0, "strategy_value": 25975.201381398685, "buy_hold_value": 26876.126200505834, "strategy_multiplier": 1.0390080552559473, "buy_hold_multiplier": 1.0750450480202334}, {"date": "2026-04-22", "close": 131.89314492009862, "actual_return": -0.004025653851945754, "predicted_return": 0.0022020895892410942, "signal": "BUY", "position": 1, "strategy_value": 25865.46008506021, "buy_hold_value": 26767.932219541388, "strategy_multiplier": 1.0346184034024084, "buy_hold_multiplier": 1.0707172887816556}, {"date": "2026-04-23", "close": 131.3621887732058, "actual_return": 0.04346567778964361, "predicted_return": 0.0005475417537741435, "signal": "HOLD", "position": 1, "strategy_value": 26989.719838998324, "buy_hold_value": 27931.418536490994, "strategy_multiplier": 1.0795887935599329, "buy_hold_multiplier": 1.1172567414596397}, {"date": "2026-04-24", "close": 137.0719353441643, "actual_return": 0.003208722753060389, "predicted_return": 0.0026538087778627626, "signal": "BUY", "position": 1, "strategy_value": 27076.322367144443, "buy_hold_value": 28021.042714674284, "strategy_multiplier": 1.0830528946857778, "buy_hold_multiplier": 1.1208417085869713}, {"date": "2026-04-27", "close": 137.51176118190915, "actual_return": 0.008871141693961526, "predicted_return": 0.004799842684539059, "signal": "BUY", "position": 1, "strategy_value": 27316.52025941476, "buy_hold_value": 28269.62135500871, "strategy_multiplier": 1.0926608103765905, "buy_hold_multiplier": 1.1307848542003482}, {"date": "2026-04-28", "close": 138.73164749994007, "actual_return": 0.010509538950047581, "predicted_return": 0.007613330875913589, "signal": "BUY", "position": 1, "strategy_value": 27603.604293060842, "buy_hold_value": 28566.72204174227, "strategy_multiplier": 1.1041441717224336, "buy_hold_multiplier": 1.1426688816696908}, {"date": "2026-04-29", "close": 140.18965315294497, "actual_return": -0.004044640695950785, "predicted_return": 0.007576640210411699, "signal": "BUY", "position": 1, "strategy_value": 27491.957631782207, "buy_hold_value": 28451.179915222325, "strategy_multiplier": 1.0996783052712882, "buy_hold_multiplier": 1.138047196608893}, {"date": "2026-04-30", "close": 139.62263637665134, "actual_return": -0.003526620689593085, "predicted_return": 0.006294798066582195, "signal": "BUY", "position": 1, "strategy_value": 27395.003925200548, "buy_hold_value": 28350.843395489966, "strategy_multiplier": 1.095800157008022, "buy_hold_multiplier": 1.1340337358195987}, {"date": "2026-05-01", "close": 139.13024029846991, "actual_return": -0.004465178156532024, "predicted_return": -0.0015471086394030125, "signal": "HOLD", "position": 1, "strategy_value": 27272.680352075633, "buy_hold_value": 28224.251828841163, "strategy_multiplier": 1.0909072140830254, "buy_hold_multiplier": 1.1289700731536465}, {"date": "2026-05-04", "close": 138.50899898857614, "actual_return": 0.014094818054520397, "predicted_return": -0.002722167399178966, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 28622.067523093643, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.1448827009237457}, {"date": "2026-05-05", "close": 140.46125812823388, "actual_return": -0.011547415452209386, "predicted_return": -0.0043513436996601065, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 28291.55661830329, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.1316622647321315}, {"date": "2026-05-06", "close": 138.83929362568713, "actual_return": -0.003646047686923559, "predicted_return": -0.004209372327080525, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 28188.404253735658, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.1275361701494264}, {"date": "2026-05-07", "close": 138.3330789403091, "actual_return": 0.0031759825578661083, "predicted_return": -0.0010955762335720287, "signal": "HOLD", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 28277.9301339796, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.131117205359184}, {"date": "2026-05-08", "close": 138.77242238619942, "actual_return": -0.008945252405836546, "predicted_return": -0.0022999402207259205, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 28024.976911416543, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.1209990764566617}, {"date": "2026-05-11", "close": 137.5310680409855, "actual_return": -0.024060984778791483, "predicted_return": -0.0003236717867480121, "signal": "HOLD", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 27350.668368524966, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.0940267347409987}, {"date": "2026-05-12", "close": 134.2219351062404, "actual_return": -0.021651854776196355, "predicted_return": -0.002057923629517564, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 26758.475668977757, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.0703390267591102}, {"date": "2026-05-13", "close": 131.31578125954005, "actual_return": -0.009750293666550336, "predicted_return": -0.0034056660380610477, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 26497.572673135983, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.0599029069254393}, {"date": "2026-05-14", "close": 130.03541382920704, "actual_return": -0.018000484989810106, "predicted_return": -0.0035845892569991347, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 26020.603513966795, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.0408241405586718}, {"date": "2026-05-15", "close": 127.69471331443066, "actual_return": 0.012430589666278191, "predicted_return": -0.0058294422056773204, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 26344.05495911783, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.0537621983647132}, {"date": "2026-05-18", "close": 129.28203389819538, "actual_return": -0.0017850396517229417, "predicted_return": -0.0036447962229686037, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 26297.029776428637, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.0518811910571455}, {"date": "2026-05-19", "close": 129.0512603414317, "actual_return": -0.0016454747017964344, "predicted_return": -0.002043096190529332, "signal": "SELL", "position": 0, "strategy_value": 27267.22581600522, "buy_hold_value": 26253.758679199134, "strategy_multiplier": 1.0906890326402088, "buy_hold_multiplier": 1.0501503471679654}, {"date": "2026-05-20", "close": 128.83890975730495, "actual_return": -0.015925873331784857, "predicted_return": 0.004595448805095409, "signal": "BUY", "position": 1, "strategy_value": 26827.604837264036, "buy_hold_value": 25835.644643990963, "strategy_multiplier": 1.0731041934905614, "buy_hold_multiplier": 1.0334257857596385}, {"date": "2026-05-21", "close": 126.78703760030484, "actual_return": 0.008818439891121965, "predicted_return": 0.005322509733713374, "signal": "BUY", "position": 1, "strategy_value": 27064.182457944222, "buy_hold_value": 26063.474723332383, "strategy_multiplier": 1.0825672983177688, "buy_hold_multiplier": 1.0425389889332954}]};
+    const equity = report.equity;
+    const cashInput = document.getElementById('startingCash');
+    const chart = document.getElementById('equityChart');
+    const ctx = chart.getContext('2d');
+    cashInput.value = Math.round(report.portfolio.starting_cash);
+    document.getElementById('tradeCost').value = report.portfolio.trade_cost_bps;
+
+    const money = new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: 'USD',
+      maximumFractionDigits: 0
+    });
+    const pct = value => `${(value * 100).toFixed(1)}%`;
+
+    function scaledRows() {
+      const startingCash = Math.max(1, Number(cashInput.value) || 1);
+      return equity.map(row => ({
+        ...row,
+        strategy_value_scaled: row.strategy_multiplier * startingCash,
+        buy_hold_value_scaled: row.buy_hold_multiplier * startingCash
+      }));
+    }
+
+    function setTone(element, value) {
+      element.classList.toggle('positive', value >= 0);
+      element.classList.toggle('negative', value < 0);
+    }
+
+    function updateStats(rows) {
+      const last = rows[rows.length - 1];
+      const modelReturn = last.strategy_multiplier - 1;
+      const benchReturn = last.buy_hold_multiplier - 1;
+      const excess = modelReturn - benchReturn;
+
+      document.getElementById('modelValue').textContent = money.format(last.strategy_value_scaled);
+      document.getElementById('benchValue').textContent = money.format(last.buy_hold_value_scaled);
+      document.getElementById('modelReturn').textContent = pct(modelReturn);
+      document.getElementById('excessReturn').textContent = pct(excess);
+      setTone(document.getElementById('modelReturn'), modelReturn);
+      setTone(document.getElementById('excessReturn'), excess);
+    }
+
+    function drawChart(rows) {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = chart.getBoundingClientRect();
+      chart.width = Math.round(rect.width * dpr);
+      chart.height = Math.round(rect.height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const width = rect.width;
+      const height = rect.height;
+      const pad = { left: 72, right: 18, top: 18, bottom: 44 };
+      const values = rows.flatMap(row => [row.strategy_value_scaled, row.buy_hold_value_scaled]);
+      let min = Math.min(...values);
+      let max = Math.max(...values);
+      const span = Math.max(1, max - min);
+      min -= span * 0.08;
+      max += span * 0.08;
+
+      const x = index => pad.left + (index / Math.max(1, rows.length - 1)) * (width - pad.left - pad.right);
+      const y = value => pad.top + (1 - ((value - min) / (max - min))) * (height - pad.top - pad.bottom);
+
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = '#d7e0df';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#607078';
+      ctx.font = '12px Arial';
+
+      for (let i = 0; i <= 4; i++) {
+        const value = min + ((max - min) * i / 4);
+        const yy = y(value);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, yy);
+        ctx.lineTo(width - pad.right, yy);
+        ctx.stroke();
+        ctx.fillText(money.format(value), 8, yy + 4);
+      }
+
+      function line(key, color) {
+        ctx.beginPath();
+        rows.forEach((row, index) => {
+          const xx = x(index);
+          const yy = y(row[key]);
+          if (index === 0) ctx.moveTo(xx, yy);
+          else ctx.lineTo(xx, yy);
+        });
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
+
+      line('buy_hold_value_scaled', '#c26f20');
+      line('strategy_value_scaled', '#1769aa');
+
+      rows.forEach((row, index) => {
+        if (row.signal === 'HOLD') return;
+        const xx = x(index);
+        const yy = y(row.strategy_value_scaled);
+        ctx.fillStyle = row.signal === 'BUY' ? '#0f8f62' : '#b63b47';
+        ctx.beginPath();
+        ctx.arc(xx, yy, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      const first = rows[0];
+      const last = rows[rows.length - 1];
+      ctx.fillStyle = '#607078';
+      ctx.fillText(first.date, pad.left, height - 14);
+      const text = last.date;
+      ctx.fillText(text, width - pad.right - ctx.measureText(text).width, height - 14);
+    }
+
+    function updateTables() {
+      const metrics = [
+        ['Direction accuracy', pct(report.metrics.direction_accuracy)],
+        ['Baseline direction accuracy', pct(report.metrics.baseline_direction_accuracy)],
+        ['Return MAE', pct(report.metrics.return_mae)],
+        ['Strategy max drawdown', pct(report.portfolio.max_drawdown)],
+        ['Buy and hold max drawdown', pct(report.portfolio.buy_hold_max_drawdown)],
+        ['Trades', report.portfolio.trades.toFixed(0)],
+        ['Market exposure', pct(report.portfolio.market_exposure)]
+      ];
+      document.getElementById('metricRows').innerHTML = metrics
+        .map(([key, value]) => `<tr><td>${key}</td><td>${value}</td></tr>`)
+        .join('');
+
+      const pred = report.prediction;
+      const forecast = [
+        ['Last date', pred.last_date],
+        ['Last close', money.format(pred.last_close)],
+        ['Predicted close', money.format(pred.predicted_close)],
+        ['Predicted return', pct(pred.predicted_return)],
+        ['Signal', pred.signal],
+        ['Confidence score', pct(pred.confidence)]
+      ];
+      document.getElementById('forecastRows').innerHTML = forecast
+        .map(([key, value]) => `<tr><td>${key}</td><td>${value}</td></tr>`)
+        .join('');
+    }
+
+    function render() {
+      const rows = scaledRows();
+      updateStats(rows);
+      drawChart(rows);
+    }
+
+    cashInput.addEventListener('input', render);
+    window.addEventListener('resize', render);
+    updateTables();
+    render();
+  </script>
+</body>
+</html>
