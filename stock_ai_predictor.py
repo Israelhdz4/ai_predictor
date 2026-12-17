@@ -92,7 +92,7 @@ def load_yfinance(ticker: str, period: str) -> pd.DataFrame:
             "pip install yfinance"
         ) from exc
 
-    frame = yf.download(ticker, period=period, auto_adjust=False, progress=False)
+    frame = yf.download(ticker, period=period, auto_adjust=True, progress=False)
     if frame.empty:
         raise SystemExit(f"No price data returned for ticker {ticker!r}.")
 
@@ -148,7 +148,9 @@ def normalize_market_frame(frame: pd.DataFrame, source: str) -> pd.DataFrame:
     }
 
     if date_col is None:
-        frame = frame.reset_index().rename(columns={"index": "Date"})
+        if not isinstance(frame.index, pd.DatetimeIndex):
+            raise SystemExit(f"{source} needs a Date column or DatetimeIndex.")
+        frame = frame.rename_axis("Date").reset_index()
         date_col = "Date"
     if close_col is None:
         raise SystemExit(f"{source} must contain a Close or Adj Close column.")
@@ -170,13 +172,19 @@ def normalize_market_frame(frame: pd.DataFrame, source: str) -> pd.DataFrame:
     else:
         normalized["Volume"] = pd.to_numeric(frame[volume_col], errors="coerce")
 
-    normalized = normalized.dropna(subset=["Date", "Close"]).sort_values("Date")
-    normalized = normalized.drop_duplicates(subset=["Date"], keep="last")
+    if normalized.Date.isna().any() or normalized.Date.duplicated().any():
+        raise SystemExit(f"{source} has invalid or duplicate dates.")
+    values = normalized[["Open", "High", "Low", "Close", "Volume"]]
+    if (not np.isfinite(values.to_numpy(dtype=float)).all()
+            or (values.iloc[:, :4] <= 0).any().any() or (normalized.Volume < 0).any()):
+        raise SystemExit(f"{source} needs finite positive prices and nonnegative volume.")
+    normalized = normalized.sort_values("Date")
+    normalized.attrs["has_open"] = required["Open"] is not None
     normalized = normalized.reset_index(drop=True)
 
-    if len(normalized) < 120:
+    if len(normalized) < 130:
         raise SystemExit(
-            f"{source} has {len(normalized)} usable rows; at least 120 are needed."
+            f"{source} has {len(normalized)} usable rows; at least 130 are needed."
         )
 
     return normalized
@@ -215,23 +223,25 @@ def add_features(frame: pd.DataFrame, horizon: int) -> pd.DataFrame:
     data["rsi_14_scaled"] = (rsi(close, 14) - 50) / 50
 
     volume_mean = data["Volume"].rolling(20).mean().replace(0, np.nan)
-    data["volume_20_ratio"] = data["Volume"] / volume_mean - 1
+    data["volume_20_ratio"] = (data["Volume"] / volume_mean - 1).fillna(0.0)
 
     data["range_ratio"] = (data["High"] - data["Low"]) / data["Close"]
     span = (data["High"] - data["Low"]).replace(0, np.nan)
-    data["close_position"] = ((data["Close"] - data["Low"]) / span).clip(0, 1)
+    data["close_position"] = ((data["Close"] - data["Low"]) / span).clip(0, 1).fillna(0.5)
 
     data["target_return"] = data["Close"].shift(-horizon) / data["Close"] - 1
     data["target_close"] = data["Close"].shift(-horizon)
-    return data.dropna(subset=FEATURE_COLUMNS + ["target_return", "target_close"])
+    data["target_date"] = data["Date"].shift(-horizon)
+    # Keep the unlabeled tail for current forecasts and next-session fills.
+    return data.dropna(subset=FEATURE_COLUMNS).reset_index(drop=True)
 
 
 def rsi(close: pd.Series, window: int) -> pd.Series:
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(window).mean()
     loss = (-delta.clip(upper=0)).rolling(window).mean()
-    rs = gain / loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
+    movement = gain + loss
+    return (100 * gain / movement).mask(movement == 0, 50.0)
 
 
 def train_predictor(
@@ -246,21 +256,28 @@ def train_predictor(
     if not 0.1 <= test_size <= 0.5:
         raise SystemExit("--test-size must be between 0.1 and 0.5.")
 
-    data = add_features(prices, horizon=horizon)
+    if not np.isfinite(alpha) or alpha < 0 or not np.isfinite(threshold) or threshold < 0:
+        raise SystemExit("Alpha and threshold must be finite and nonnegative.")
+    features = add_features(prices, horizon=horizon)
+    data = features.dropna(subset=["target_return"])
     if len(data) < 80:
         raise SystemExit("Not enough feature rows after indicators were calculated.")
 
     split_at = int(len(data) * (1 - test_size))
-    train = data.iloc[:split_at].copy()
     test = data.iloc[split_at:].copy()
+    train = data.loc[data.target_date < test.Date.iloc[0]]
+    if len(train) < 30:
+        raise SystemExit("Too few mature training labels. Use more history or a shorter horizon.")
 
     x_train = train[FEATURE_COLUMNS].to_numpy(dtype=float)
     y_train = train["target_return"].to_numpy(dtype=float)
-    x_test = test[FEATURE_COLUMNS].to_numpy(dtype=float)
     y_test = test["target_return"].to_numpy(dtype=float)
 
     model = RidgeReturnModel(alpha=alpha).fit(x_train, y_train)
-    test["predicted_return"] = model.predict(x_test)
+    features.loc[split_at:, "backtest_prediction"] = model.predict(
+        features.iloc[split_at:][FEATURE_COLUMNS].to_numpy(dtype=float)
+    )
+    test["predicted_return"] = features.loc[test.index, "backtest_prediction"]
     test["predicted_close"] = test["Close"] * (1 + test["predicted_return"])
     test["signal"] = test["predicted_return"].apply(lambda value: signal(value, threshold))
 
@@ -268,7 +285,11 @@ def train_predictor(
     metrics["test_rows"] = float(len(test))
     metrics["train_rows"] = float(len(train))
 
-    latest_features = data.iloc[[-1]][FEATURE_COLUMNS].to_numpy(dtype=float)
+    # Refit only after scoring the frozen model, using all labels known today.
+    model = RidgeReturnModel(alpha).fit(
+        data[FEATURE_COLUMNS].to_numpy(dtype=float), data.target_return.to_numpy()
+    )
+    latest_features = features.iloc[[-1]][FEATURE_COLUMNS].to_numpy(dtype=float)
     predicted_return = float(model.predict(latest_features)[0])
     last_close = float(prices.iloc[-1]["Close"])
     predicted_close = last_close * (1 + predicted_return)
@@ -286,7 +307,7 @@ def train_predictor(
 
     return ModelResult(
         model=model,
-        frame=data,
+        frame=features,
         test_frame=test,
         feature_columns=FEATURE_COLUMNS,
         horizon=horizon,
@@ -332,6 +353,7 @@ def save_predictions(result: ModelResult, output_path: Path) -> None:
         [
             "Date",
             "Close",
+            "target_date",
             "target_close",
             "target_return",
             "predicted_close",
@@ -342,56 +364,67 @@ def save_predictions(result: ModelResult, output_path: Path) -> None:
     output.to_csv(output_path, index=False)
 
 
+def backtest(sessions: pd.DataFrame, signals: pd.Series, cost_bps: float) -> pd.DataFrame:
+    """Signals from the preceding close, indexed by execution day.
+
+    Hold yesterday's shares across the gap, rebalance at the open, mark at
+    the close and liquidate on the final close. Cash earns zero.
+    """
+    if not np.isfinite(cost_bps) or not 0 <= cost_bps < 10_000:
+        raise ValueError("Cost must be finite and in [0, 10000) bps.")
+    if not sessions.attrs.get("has_open", True):
+        raise ValueError("Backtesting needs observed Open prices.")
+    if (sessions.empty or not signals.index.equals(sessions.index)
+            or not signals.isin(["BUY", "SELL", "HOLD"]).all()):
+        raise ValueError("Supply one aligned BUY, SELL or HOLD per execution date.")
+    position = signals.map({"BUY": 1, "SELL": 0}).ffill().fillna(0).astype(int)
+    prior = position.shift(fill_value=0)
+    changes = (position - prior).abs()
+    fee = 1 - cost_bps / 10_000
+    gap = (sessions.Open / sessions.Close.shift()).fillna(1.0)
+    intraday = sessions.Close / sessions.Open
+    growth = gap.where(prior == 1, 1.0) * fee ** changes * intraday.where(position == 1, 1.0)
+    growth.iloc[-1] *= fee ** int(position.iloc[-1])
+    changes.iloc[-1] += position.iloc[-1]
+    return pd.DataFrame({
+        "date": sessions.Date.dt.strftime("%Y-%m-%d"),
+        "close": sessions.Close,
+        "signal": signals,
+        "position": position,
+        "trades": changes,
+        "strategy_multiplier": growth.cumprod(),
+    })
+
+
 def simulate_portfolio(
     result: ModelResult,
     starting_cash: float = 10_000.0,
-    trade_cost_bps: float = 0.0,
+    trade_cost_bps: float = 5.0,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
-    if starting_cash <= 0:
-        raise SystemExit("--starting-cash must be greater than 0.")
-    if trade_cost_bps < 0:
-        raise SystemExit("--trade-cost-bps cannot be negative.")
-
-    rows = result.test_frame.copy().reset_index(drop=True)
-    strategy_value = starting_cash
-    buy_hold_value = starting_cash
-    position = 0
-    trades = 0
-    equity_rows: list[dict[str, object]] = []
-
-    for row in rows.itertuples(index=False):
-        next_position = position
-        if row.signal == "BUY":
-            next_position = 1
-        elif row.signal == "SELL":
-            next_position = 0
-
-        if next_position != position:
-            trades += 1
-            strategy_value *= 1 - (trade_cost_bps / 10_000)
-        position = next_position
-
-        period_return = float(row.target_return)
-        if position == 1:
-            strategy_value *= 1 + period_return
-        buy_hold_value *= 1 + period_return
-
-        equity_rows.append(
-            {
-                "date": row.Date.date().isoformat(),
-                "close": float(row.Close),
-                "actual_return": period_return,
-                "predicted_return": float(row.predicted_return),
-                "signal": row.signal,
-                "position": position,
-                "strategy_value": strategy_value,
-                "buy_hold_value": buy_hold_value,
-                "strategy_multiplier": strategy_value / starting_cash,
-                "buy_hold_multiplier": buy_hold_value / starting_cash,
-            }
-        )
-
-    equity = pd.DataFrame(equity_rows)
+    if not np.isfinite(starting_cash) or starting_cash <= 0:
+        raise SystemExit("--starting-cash must be positive and finite.")
+    # The forecast horizon describes the label. Each trading day earns
+    # exactly one day's P&L, even when successive labels overlap.
+    first = result.test_frame.index[0]
+    sessions = result.frame.iloc[first + 1:].reset_index(drop=True)
+    decisions = result.frame.iloc[first:-1]
+    # Never use the final refit in the backtest. Use frozen forecasts for
+    # the entire execution window, including the unscored tail.
+    returns = decisions["backtest_prediction"].to_numpy()
+    signals = pd.Series([signal(value, result.threshold) for value in returns])
+    try:
+        equity = backtest(sessions, signals, trade_cost_bps)
+        benchmark = backtest(sessions, pd.Series("BUY", index=sessions.index), trade_cost_bps)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    equity["signal_date"] = decisions.Date.dt.strftime("%Y-%m-%d").to_numpy()
+    equity["predicted_return"] = returns
+    equity["buy_hold_multiplier"] = benchmark.strategy_multiplier
+    equity["strategy_value"] = starting_cash * equity.strategy_multiplier
+    equity["buy_hold_value"] = starting_cash * equity.buy_hold_multiplier
+    strategy_value = equity.strategy_value.iloc[-1]
+    buy_hold_value = equity.buy_hold_value.iloc[-1]
+    trades = equity.trades.sum()
     metrics = {
         "starting_cash": starting_cash,
         "final_strategy_value": float(strategy_value),
@@ -409,7 +442,8 @@ def simulate_portfolio(
 
 
 def max_drawdown(series: pd.Series) -> float:
-    running_peak = series.cummax()
+    """Worst decline of a wealth multiple, including the starting value of 1."""
+    running_peak = series.cummax().clip(lower=1.0)
     drawdown = series / running_peak - 1
     return float(drawdown.min())
 
@@ -441,7 +475,7 @@ def save_html_report(
 
 
 def render_html_report(payload: dict[str, object]) -> str:
-    payload_json = json.dumps(payload)
+    payload_json = json.dumps(payload, allow_nan=False).replace("<", "\\u003c")
     title = html.escape(str(payload["label"]))
     return f"""<!doctype html>
 <html lang="en">
@@ -612,7 +646,7 @@ def render_html_report(payload: dict[str, object]) -> str:
 <body>
   <header>
     <h1>AI Stock Predictor Report</h1>
-    <p class="subhead">Dataset: {title}. Educational use only; this is not financial advice.</p>
+    <p class="subhead">Dataset: {title}. Forecast horizon: {payload["horizon"]} session(s). Educational simulation only.</p>
   </header>
   <main>
     <section class="controls">
@@ -621,7 +655,7 @@ def render_html_report(payload: dict[str, object]) -> str:
         <input id="startingCash" type="number" min="1" step="100" value="10000">
       </label>
       <label>
-        Trade cost, basis points
+        Cost per side, basis points
         <input id="tradeCost" type="number" min="0" step="1" value="0" disabled>
       </label>
       <p class="note">The chart rescales from model multipliers, so changing the starting amount shows how the same backtest would look with a different bankroll.</p>
@@ -663,7 +697,7 @@ def render_html_report(payload: dict[str, object]) -> str:
         <table>
           <tbody id="forecastRows"></tbody>
         </table>
-        <p class="note">Signals use the configured neutral threshold. HOLD keeps the current long/cash position in the portfolio simulation.</p>
+        <p class="note">Signals execute at the next open. HOLD maintains exposure. Both portfolios pay costs on entry and exit, including liquidation at the last close.</p>
       </div>
     </section>
   </main>
@@ -787,7 +821,7 @@ def render_html_report(payload: dict[str, object]) -> str:
     function updateTables() {{
       const metrics = [
         ['Direction accuracy', pct(report.metrics.direction_accuracy)],
-        ['Baseline direction accuracy', pct(report.metrics.baseline_direction_accuracy)],
+        ['Majority direction (hindsight)', pct(report.metrics.baseline_direction_accuracy)],
         ['Return MAE', pct(report.metrics.return_mae)],
         ['Strategy max drawdown', pct(report.portfolio.max_drawdown)],
         ['Buy and hold max drawdown', pct(report.portfolio.buy_hold_max_drawdown)],
@@ -805,7 +839,7 @@ def render_html_report(payload: dict[str, object]) -> str:
         ['Predicted close', money.format(pred.predicted_close)],
         ['Predicted return', pct(pred.predicted_return)],
         ['Signal', pred.signal],
-        ['Confidence score', pct(pred.confidence)]
+        ['Signal strength (heuristic, not a probability)', pct(pred.confidence)]
       ];
       document.getElementById('forecastRows').innerHTML = forecast
         .map(([key, value]) => `<tr><td>${{key}}</td><td>${{value}}</td></tr>`)
@@ -841,7 +875,7 @@ def print_report(result: ModelResult, label: str) -> None:
     print(f"Predicted close: ${prediction['predicted_close']:.2f}")
     print(f"Predicted return: {prediction['predicted_return'] * 100:.2f}%")
     print(f"Signal: {prediction['signal']}")
-    print(f"Confidence score: {prediction['confidence'] * 100:.1f}%")
+    print(f"Signal strength (heuristic, not a probability): {prediction['confidence'] * 100:.1f}%")
 
     print("\nBacktest")
     print("--------")
@@ -851,7 +885,7 @@ def print_report(result: ModelResult, label: str) -> None:
     print(f"Return RMSE: {metrics['return_rmse'] * 100:.2f}%")
     print(f"Direction accuracy: {metrics['direction_accuracy'] * 100:.1f}%")
     print(
-        "Baseline direction accuracy: "
+        "Majority direction (hindsight): "
         f"{metrics['baseline_direction_accuracy'] * 100:.1f}%"
     )
 
@@ -884,8 +918,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--trade-cost-bps",
         type=float,
-        default=0.0,
-        help="Transaction cost in basis points when the simulated position changes.",
+        default=5.0,
+        help="Cost per side in basis points, including slippage (default 5).",
     )
     parser.add_argument(
         "--html-report",
@@ -917,6 +951,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     print_report(result, label=label)
+
+    if prices.attrs.get("has_open", True):
+        _, stats = simulate_portfolio(result, args.starting_cash, args.trade_cost_bps)
+        print(f"Net strategy: {stats['strategy_return']:.2%} | "
+              f"Buy and hold: {stats['buy_hold_return']:.2%} | "
+              f"Max drawdown: {stats['max_drawdown']:.2%} | "
+              f"Fills: {stats['trades']:.0f} at {args.trade_cost_bps:g} bps")
+    else:
+        print("Portfolio skipped because Open prices are missing.")
 
     if args.save_predictions:
         save_predictions(result, args.save_predictions)
